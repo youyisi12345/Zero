@@ -575,7 +575,7 @@ export const getActiveConnection = async () => {
 
 export const connectionToDriver = (activeConnection: typeof connection.$inferSelect) => {
   if (!activeConnection.accessToken || !activeConnection.refreshToken) {
-    throw new Error(`Invalid connection ${JSON.stringify(activeConnection?.id)}`);
+    throw new Error(`[connectionToDriver] Invalid connection ${JSON.stringify(activeConnection)}`);
   }
 
   return createDriver(activeConnection.providerId, {

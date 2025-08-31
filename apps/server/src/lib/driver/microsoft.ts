@@ -12,30 +12,44 @@ import type {
   User,
 } from '@microsoft/microsoft-graph-types';
 import type { IOutgoingMessage, Label, ParsedMessage } from '../../types';
+import type { MailManager, ManagerConfig, ParsedDraft } from './types';
 import { sanitizeTipTapHtml } from '../sanitize-tip-tap-html';
 import { Client } from '@microsoft/microsoft-graph-client';
-import type { MailManager, ManagerConfig } from './types';
-import { getContext } from 'hono/context-storage';
 import type { CreateDraftData } from '../schemas';
-import type { HonoContext } from '../../ctx';
+import { env } from '../../env';
 import * as he from 'he';
 
 export class OutlookMailManager implements MailManager {
   private graphClient: Client;
+  private accessToken: string;
+  private refreshToken: string;
+  private tokenExpiry: number = 0;
 
   constructor(public config: ManagerConfig) {
+    this.accessToken = config.auth.accessToken;
+    this.refreshToken = config.auth.refreshToken;
+
     const getAccessToken = async () => {
-      const c = getContext<HonoContext>();
-      const data = await c.var.auth.api.getAccessToken({
-        body: {
-          providerId: 'microsoft',
-          userId: config.auth.userId,
-          // accountId: config.auth.accountId,
-        },
-        headers: c.req.raw.headers,
-      });
-      if (!data.accessToken) throw new Error('Failed to get access token');
-      return data.accessToken;
+      // Check if token is still valid (with 5 minute buffer)
+      const now = Math.floor(Date.now() / 1000);
+      if (this.accessToken && this.tokenExpiry > now + 300) {
+        return this.accessToken;
+      }
+
+      // Refresh the token
+      try {
+        const tokenData = await this.refreshAccessToken();
+        this.accessToken = tokenData.accessToken;
+        if (tokenData.refreshToken) {
+          this.refreshToken = tokenData.refreshToken;
+        }
+        // Set expiry to 50 minutes from now (tokens usually last 60 minutes)
+        this.tokenExpiry = now + 3000;
+        return this.accessToken;
+      } catch (error) {
+        console.error('Failed to refresh Microsoft access token:', error);
+        throw new Error('Failed to refresh access token');
+      }
     };
 
     this.graphClient = Client.initWithMiddleware({
@@ -43,6 +57,49 @@ export class OutlookMailManager implements MailManager {
         getAccessToken,
       },
     });
+  }
+
+  public listHistory<T>(historyId: string): Promise<{ history: T[]; historyId: string }> {
+    return this.withErrorHandler(
+      'listHistory',
+      async () => {
+        // added this as Microsoft Graph API doesn't have a direct equivalent to Gmail's history API
+        // this is a placeholder implementation that returns empty results
+        console.warn('[listHistory] listHistory is not implemented for Microsoft Graph API');
+        return { history: [] as T[], historyId };
+      },
+      { historyId },
+    );
+  }
+
+  private async refreshAccessToken(): Promise<{ accessToken: string; refreshToken?: string }> {
+    const response = await fetch('https://login.microsoftonline.com/common/oauth2/v2.0/token', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({
+        client_id: env.MICROSOFT_CLIENT_ID,
+        client_secret: env.MICROSOFT_CLIENT_SECRET,
+        refresh_token: this.refreshToken,
+        grant_type: 'refresh_token',
+        scope: this.getScope(),
+      }),
+    });
+
+    if (!response.ok) {
+      const error = await response.text();
+      throw new Error(`Failed to refresh token: ${error}`);
+    }
+
+    const data = (await response.json()) as {
+      access_token: string;
+      refresh_token?: string;
+    };
+    return {
+      accessToken: data.access_token,
+      refreshToken: data.refresh_token, // Microsoft sometimes returns a new refresh token
+    };
   }
 
   public getScope(): string {
@@ -74,6 +131,49 @@ export class OutlookMailManager implements MailManager {
       { messageId, attachmentId },
     );
   }
+  public getMessageAttachments(messageId: string) {
+    return this.withErrorHandler(
+      'getMessageAttachments',
+      async () => {
+        const message: Message = await this.graphClient
+          .api(`/me/messages/${messageId}`)
+          .select('id,attachments')
+          .get();
+
+        if (!message || !message.attachments) {
+          return [];
+        }
+
+        const attachments = await Promise.all(
+          message.attachments.map(async (att) => {
+            if (!att.id || !att.name || att.size === undefined) {
+              return null;
+            }
+
+            const attachmentContent = await this.graphClient
+              .api(`/me/messages/${message.id}/attachments/${att.id}`)
+              .get();
+
+            if (!attachmentContent.contentBytes) {
+              return null;
+            }
+
+            return {
+              filename: att.name,
+              mimeType: att.contentType || 'application/octet-stream',
+              size: att.size,
+              attachmentId: att.id,
+              headers: [],
+              body: attachmentContent.contentBytes,
+            };
+          }),
+        );
+
+        return attachments.filter((a): a is NonNullable<typeof a> => a !== null);
+      },
+      { messageId },
+    );
+  }
   public getEmailAliases() {
     return this.withErrorHandler('getEmailAliases', async () => {
       const user: User = await this.graphClient.api('/me').select('mail,userPrincipalName').get();
@@ -86,22 +186,22 @@ export class OutlookMailManager implements MailManager {
       return aliases;
     });
   }
-  public markAsRead(messageIds: string[]) {
+  public markAsRead(threadIds: string[]) {
     return this.withErrorHandler(
       'markAsRead',
       async () => {
-        await this.modifyMessageReadStatus(messageIds, true);
+        await this.modifyMessageReadStatus(threadIds, true);
       },
-      { messageIds },
+      { threadIds },
     );
   }
-  public markAsUnread(messageIds: string[]) {
+  public markAsUnread(threadIds: string[]) {
     return this.withErrorHandler(
       'markAsUnread',
       async () => {
-        await this.modifyMessageReadStatus(messageIds, false);
+        await this.modifyMessageReadStatus(threadIds, false);
       },
-      { messageIds },
+      { threadIds },
     );
   }
   private async modifyMessageReadStatus(messageIds: string[], isRead: boolean) {
@@ -133,7 +233,7 @@ export class OutlookMailManager implements MailManager {
           .select('id,displayName,userPrincipalName,mail')
           .get();
 
-        let photoUrl = '';
+        const photoUrl = '';
         try {
           // Requires separate fetching logic
         } catch (error: unknown) {
@@ -428,7 +528,7 @@ export class OutlookMailManager implements MailManager {
           saveToSentItems: true,
         });
 
-        return res;
+        return res || {};
       },
       { data, email: this.config.auth?.email },
     );
@@ -456,8 +556,12 @@ export class OutlookMailManager implements MailManager {
   }
   public modifyLabels(
     messageIds: string[],
-    options: { addLabels: string[]; removeLabels: string[] },
+    addOrOptions: { addLabels: string[]; removeLabels: string[] } | string[],
+    maybeRemove?: string[],
   ) {
+    const options = Array.isArray(addOrOptions)
+      ? { addLabels: addOrOptions as string[], removeLabels: maybeRemove ?? [] }
+      : addOrOptions;
     return this.withErrorHandler(
       'modifyLabels',
       async () => {
@@ -467,7 +571,7 @@ export class OutlookMailManager implements MailManager {
           options.removeLabels,
         );
       },
-      { messageIds, options },
+      { messageIds, addOrOptions, maybeRemove },
     );
   }
   private async modifyMessageLabelsOrFolders(
@@ -698,15 +802,11 @@ export class OutlookMailManager implements MailManager {
         if (data.attachments && data.attachments.length > 0) {
           const regularAttachments = await Promise.all(
             data.attachments.map(async (file) => {
-              const arrayBuffer = await file.arrayBuffer();
-              const buffer = Buffer.from(arrayBuffer);
-              const base64Content = buffer.toString('base64');
-
               return {
                 '@odata.type': '#microsoft.graph.fileAttachment',
                 name: file.name,
                 contentType: file.type || 'application/octet-stream',
-                contentBytes: base64Content,
+                contentBytes: file.base64,
               };
             }),
           );
@@ -1182,15 +1282,11 @@ export class OutlookMailManager implements MailManager {
     if (attachments?.length > 0) {
       const regularAttachments = await Promise.all(
         attachments.map(async (file) => {
-          const arrayBuffer = await file.arrayBuffer();
-          const buffer = Buffer.from(arrayBuffer);
-          const base64Content = buffer.toString('base64');
-
           return {
             '@odata.type': '#microsoft.graph.fileAttachment',
             name: file.name,
             contentType: file.type || 'application/octet-stream',
-            contentBytes: base64Content,
+            contentBytes: file.base64,
           };
         }),
       );
@@ -1203,7 +1299,7 @@ export class OutlookMailManager implements MailManager {
 
     return outlookMessage;
   }
-  private parseOutlookDraft(draftMessage: Message) {
+  private parseOutlookDraft(draftMessage: Message): ParsedDraft | null {
     if (!draftMessage) return null;
 
     const to =
@@ -1228,12 +1324,14 @@ export class OutlookMailManager implements MailManager {
 
     return {
       id: draftMessage.id || '',
-      to,
-      cc,
-      bcc,
-      subject: subject ? he.decode(subject).trim() : '',
-      content,
-      rawMessage: draftMessage, // Include raw Graph message
+      to: to.length > 0 ? to : undefined,
+      cc: cc.length > 0 ? cc : undefined,
+      bcc: bcc.length > 0 ? bcc : undefined,
+      subject: subject ? he.decode(subject).trim() : undefined,
+      content: content || undefined,
+      rawMessage: {
+        internalDate: draftMessage.receivedDateTime || undefined,
+      },
     };
   }
   private async withErrorHandler<T>(
@@ -1287,8 +1385,5 @@ export class OutlookMailManager implements MailManager {
       if (isFatal) void deleteActiveConnection();
       throw new StandardizedError(error, operation, context);
     }
-  }
-  listHistory<T>(historyId: string): Promise<{ history: T[]; historyId: string }> {
-    return Promise.resolve({ history: [], historyId });
   }
 }
