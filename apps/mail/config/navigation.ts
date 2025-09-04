@@ -212,6 +212,7 @@ export const navigationConfig: Record<string, NavConfig> = {
             url: '/settings/danger-zone',
             icon: Danger,
           },
+
         ].map((item) => ({
           ...item,
           isSettingsPage: true,
